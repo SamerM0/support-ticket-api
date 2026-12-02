@@ -12,14 +12,24 @@ class UserBase(BaseModel):
 
 
 class UserCreate(UserBase):
-    pass
+    password: str = Field(min_length=8)
 
 
-class UserResponse(UserBase):
+class UserPublic(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    username: str
     role: UserRole
+
+
+class UserPrivate(UserPublic):
+    email: EmailStr
+
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str
 
 
 class UserUpdateData(BaseModel):
