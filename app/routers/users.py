@@ -9,11 +9,10 @@ from app import models
 from app.auth import (
     create_access_token,
     hash_password,
-    oauth2_scheme,
-    verify_access_token,
     verify_password,
 )
-from app.dependencies import SessionDep
+from app.dependencies import CurrentUser, SessionDep
+from app.enums import UserRole
 from app.schemas import (
     TicketResponse,
     Token,
@@ -84,38 +83,17 @@ async def login_for_access_token(
 
 
 @router.get("/me", response_model=UserPrivate)
-async def get_current_user(
-    token: Annotated[str, Depends(oauth2_scheme)], db: SessionDep
-):
-    user_id = verify_access_token(token)
-    if user_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    try:
-        user_id_int = int(user_id)
-    except (TypeError, ValueError):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    result = await db.execute(select(models.User).where(models.User.id == user_id_int))
-    user = result.scalars().first()
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User not found",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    return user
+async def get_current_user(current_user: CurrentUser, db: SessionDep):
+    return current_user
 
 
 @router.get("/{user_id}", response_model=UserPublic)
-async def get_user(user_id: int, db: SessionDep):
+async def get_user(user_id: int, current_user: CurrentUser, db: SessionDep):
+    if current_user.id != user_id and current_user.role is UserRole.CUSTOMER:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to view user.",
+        )
     result = await db.execute(select(models.User).where(models.User.id == user_id))
     user = result.scalars().first()
     if not user:
@@ -126,15 +104,16 @@ async def get_user(user_id: int, db: SessionDep):
 
 
 @router.patch("/{user_id}", response_model=UserPrivate)
-async def update_user(user_id: int, user_data: UserUpdateData, db: SessionDep):
-    result = await db.execute(select(models.User).where(models.User.id == user_id))
-    user = result.scalars().first()
-    if not user:
+async def update_user(
+    user_id: int, current_user: CurrentUser, user_data: UserUpdateData, db: SessionDep
+):
+    if current_user.id != user_id:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="User not found."
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to update user.",
         )
 
-    if user_data.username is not None and user_data.username != user.username:
+    if user_data.username is not None and user_data.username != current_user.username:
         result = await db.execute(
             select(models.User).where(models.User.username == user_data.username)
         )
@@ -145,7 +124,7 @@ async def update_user(user_id: int, user_data: UserUpdateData, db: SessionDep):
                 detail="Username already exists.",
             )
 
-    if user_data.email is not None and user_data.email != user.email:
+    if user_data.email is not None and user_data.email != current_user.email:
         result = await db.execute(
             select(models.User).where(models.User.email == user_data.email)
         )
@@ -159,14 +138,21 @@ async def update_user(user_id: int, user_data: UserUpdateData, db: SessionDep):
     new_data = user_data.model_dump(exclude_none=True, exclude_unset=True)
 
     for field, value in new_data.items():
-        setattr(user, field, value)
+        setattr(current_user, field, value)
     await db.commit()
-    await db.refresh(user)
-    return user
+    await db.refresh(current_user)
+    return current_user
 
 
 @router.patch("/{user_id}/role", response_model=UserPrivate)
-async def update_user_role(user_id: int, user_role: UserUpdateRole, db: SessionDep):
+async def update_user_role(
+    user_id: int, current_user: CurrentUser, user_role: UserUpdateRole, db: SessionDep
+):
+    if current_user.role is not UserRole.ADMIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to update user.",
+        )
     result = await db.execute(select(models.User).where(models.User.id == user_id))
     user = result.scalars().first()
     if not user:
@@ -181,7 +167,12 @@ async def update_user_role(user_id: int, user_role: UserUpdateRole, db: SessionD
 
 
 @router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_user(user_id: int, db: SessionDep):
+async def delete_user(user_id: int, current_user: CurrentUser, db: SessionDep):
+    if current_user.role is not UserRole.ADMIN and current_user.id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to update user.",
+        )
     result = await db.execute(
         select(models.User)
         .options(
@@ -208,8 +199,21 @@ async def delete_user(user_id: int, db: SessionDep):
 
 
 # Get user tickets
+@router.get("/me/tickets", response_model=list[TicketResponse])
+async def get_current_user_tickets(current_user: CurrentUser, db: SessionDep):
+    result = await db.execute(
+        select(models.Ticket).where(models.Ticket.customer_id == current_user.id)
+    )
+    return result.scalars().all()
+
+
 @router.get("/{user_id}/tickets", response_model=list[TicketResponse])
-async def get_user_tickets(user_id: int, db: SessionDep):
+async def get_user_ticket(user_id: int, current_user: CurrentUser, db: SessionDep):
+    if current_user.id != user_id and current_user.role is UserRole.CUSTOMER:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to view tickets.",
+        )
     result = await db.execute(
         select(models.User)
         .options(selectinload(models.User.created_tickets))

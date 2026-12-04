@@ -45,7 +45,6 @@ class UserUpdateRole(BaseModel):
 class TicketBase(BaseModel):
     title: str = Field(min_length=1, max_length=100)
     content: str = Field(min_length=1)
-    customer_id: int
 
 
 class TicketCreate(TicketBase):
@@ -64,6 +63,7 @@ class TicketResponse(TicketBase):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    customer_id: int
     status: TicketStatus
     date_created: datetime
     agent_id: int | None = None
@@ -72,7 +72,6 @@ class TicketResponse(TicketBase):
 # ---------- Message Schemas ----------
 class MessageBase(BaseModel):
     content: str = Field(min_length=1)
-    author_id: int
 
 
 class MessageCreate(MessageBase):
@@ -83,4 +82,5 @@ class MessageResponse(MessageBase):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    author_id: int
     date_created: datetime
