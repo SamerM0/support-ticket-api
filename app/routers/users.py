@@ -2,8 +2,6 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
-from sqlalchemy import func, select
-from sqlalchemy.orm import selectinload
 
 from app import models
 from app.auth import (
@@ -22,6 +20,14 @@ from app.schemas import (
     UserUpdateData,
     UserUpdateRole,
 )
+from app.services.users import (
+    check_existing_user_data,
+    check_user_existance,
+    fetch_assigned_tickets,
+    fetch_created_tickets,
+    fetch_messages,
+    fetch_user_email,
+)
 
 router = APIRouter()
 
@@ -29,24 +35,7 @@ router = APIRouter()
 @router.post("", response_model=UserPrivate, status_code=status.HTTP_201_CREATED)
 async def create_user(user: UserCreate, db: SessionDep):
     # Check if username or email already exist in database
-    result = await db.execute(
-        select(models.User).where(
-            func.lower(models.User.username) == user.username.lower()
-        )
-    )
-    existing_user = result.scalars().first()
-    if existing_user:
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST, detail="Username already exists."
-        )
-
-    result = await db.execute(
-        select(models.User).where(func.lower(models.User.email) == user.email.lower())
-    )
-    existing_email = result.scalars().first()
-    if existing_email:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail="Email already exists.")
-
+    await check_existing_user_data(None, user.username, user.email, db)
     # Create user and add to database
     new_user = models.User(
         username=user.username,
@@ -65,10 +54,7 @@ async def login_for_access_token(
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()], db: SessionDep
 ):
     # Treat username field on form data as email
-    result = await db.execute(
-        select(models.User).where(models.User.email == form_data.username.lower())
-    )
-    user = result.scalars().first()
+    user = await fetch_user_email(form_data.username, db)
 
     if not user or not verify_password(form_data.password, user.password_hash):
         raise HTTPException(
@@ -78,7 +64,6 @@ async def login_for_access_token(
         )
 
     access_token = create_access_token(data={"sub": str(user.id)})
-
     return Token(access_token=access_token, token_type="bearer")
 
 
@@ -92,15 +77,9 @@ async def get_user(user_id: int, current_user: CurrentUser, db: SessionDep):
     if current_user.id != user_id and current_user.role is UserRole.CUSTOMER:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to view user.",
+            detail="Not authorized.",
         )
-    result = await db.execute(select(models.User).where(models.User.id == user_id))
-    user = result.scalars().first()
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="User not found."
-        )
-    return user
+    return await check_user_existance(user_id, db)
 
 
 @router.patch("/{user_id}", response_model=UserPrivate)
@@ -110,30 +89,11 @@ async def update_user(
     if current_user.id != user_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to update user.",
+            detail="Not authorized.",
         )
-
-    if user_data.username is not None and user_data.username != current_user.username:
-        result = await db.execute(
-            select(models.User).where(models.User.username == user_data.username)
-        )
-        existing_username = result.scalars().first()
-        if existing_username:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Username already exists.",
-            )
-
-    if user_data.email is not None and user_data.email != current_user.email:
-        result = await db.execute(
-            select(models.User).where(models.User.email == user_data.email)
-        )
-        existing_email = result.scalars().first()
-        if existing_email:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Email already exists.",
-            )
+    if user_data.email is not None:
+        user_data.email = user_data.email.lower()
+    await check_existing_user_data(user_id, user_data.username, user_data.email, db)
 
     new_data = user_data.model_dump(exclude_none=True, exclude_unset=True)
 
@@ -151,15 +111,9 @@ async def update_user_role(
     if current_user.role is not UserRole.ADMIN:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to update user.",
+            detail="Not authorized.",
         )
-    result = await db.execute(select(models.User).where(models.User.id == user_id))
-    user = result.scalars().first()
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="User not found."
-        )
-
+    user = await check_user_existance(user_id, db)
     user.role = user_role.role
     await db.commit()
     await db.refresh(user)
@@ -171,29 +125,20 @@ async def delete_user(user_id: int, current_user: CurrentUser, db: SessionDep):
     if current_user.role is not UserRole.ADMIN and current_user.id != user_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to update user.",
+            detail="Not authorized.",
         )
-    result = await db.execute(
-        select(models.User)
-        .options(
-            selectinload(models.User.created_tickets),
-            selectinload(models.User.assigned_tickets),
-            selectinload(models.User.messages),
-        )
-        .where(models.User.id == user_id)
-    )
-    user = result.scalars().first()
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="User not found."
-        )
-    if user.created_tickets or user.messages:
+    user = await check_user_existance(user_id, db)
+    created_tickets = await fetch_created_tickets(user_id, db)
+    messages = await fetch_messages(user_id, db)
+    if created_tickets or messages:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="User has tickets or messages.",
         )
-    for ticket in user.assigned_tickets:
-        ticket.agent_id = None
+    assigned_tickets = await fetch_assigned_tickets(user_id, db)
+    if assigned_tickets is not None:
+        for ticket in assigned_tickets:
+            ticket.agent_id = None
     await db.delete(user)
     await db.commit()
 
@@ -201,10 +146,7 @@ async def delete_user(user_id: int, current_user: CurrentUser, db: SessionDep):
 # Get user tickets
 @router.get("/me/tickets", response_model=list[TicketResponse])
 async def get_current_user_tickets(current_user: CurrentUser, db: SessionDep):
-    result = await db.execute(
-        select(models.Ticket).where(models.Ticket.customer_id == current_user.id)
-    )
-    return result.scalars().all()
+    return await fetch_created_tickets(current_user.id, db)
 
 
 @router.get("/{user_id}/tickets", response_model=list[TicketResponse])
@@ -212,17 +154,8 @@ async def get_user_ticket(user_id: int, current_user: CurrentUser, db: SessionDe
     if current_user.id != user_id and current_user.role is UserRole.CUSTOMER:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to view tickets.",
-        )
-    result = await db.execute(
-        select(models.User)
-        .options(selectinload(models.User.created_tickets))
-        .where(models.User.id == user_id)
-    )
-    user = result.scalars().first()
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="User not found."
+            detail="Not authorized.",
         )
 
-    return user.created_tickets
+    await check_user_existance(user_id, db)
+    return await fetch_created_tickets(user_id, db)
